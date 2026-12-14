@@ -221,7 +221,7 @@ func (c *Client) Ping(checkAllMetaServers bool) error {
 	if err != nil {
 		return err
 	}
-	return fmt.Errorf(string(b))
+	return errors.New(string(b))
 }
 
 // AcquireLease attempts to acquire the specified lease.
@@ -231,25 +231,54 @@ func (c *Client) Ping(checkAllMetaServers bool) error {
 // NOTE: Leases are not managed through the CP system and are not fully
 // consistent.  Any actions taken after acquiring a lease must be idempotent.
 func (c *Client) AcquireLease(name string) (l *Lease, err error) {
-	for n := 1; n < 11; n++ {
-		if l, err = c.acquireLease(name); err == ErrServiceUnavailable || err == ErrService {
-			// exponential backoff
-			d := time.Duration(math.Pow(10, float64(n))) * time.Millisecond
-			time.Sleep(d)
-			continue
+	const (
+		maxLeaseRounds  = 5
+		maxLeaseBackoff = time.Second
+	)
+	for n := 1; n <= maxLeaseRounds; n++ {
+		c.mu.RLock()
+		servers := append([]string(nil), c.metaServers...)
+		c.mu.RUnlock()
+
+		if len(servers) == 0 {
+			err = ErrServiceUnavailable
 		}
-		break
+
+		// Try every meta server in turn so that a single down node does not
+		// prevent the lease from being acquired.
+		for _, server := range servers {
+			l, err = c.acquireLease(server, name)
+			if err == nil || l != nil {
+				// Acquired, or another node definitively owns the lease.
+				return l, err
+			}
+			var perm *permanentLeaseError
+			if errors.As(err, &perm) {
+				// Retrying a bad request or an internal error on another
+				// server or after a backoff won't help.
+				return nil, perm.err
+			}
+		}
+
+		if n == maxLeaseRounds {
+			break
+		}
+		select {
+		case <-c.closing:
+			return nil, ErrServiceUnavailable
+		case <-time.After(min(time.Duration(math.Pow(10, float64(n)))*time.Millisecond, maxLeaseBackoff)):
+		}
 	}
-	return
+	return nil, err
 }
 
-func (c *Client) acquireLease(name string) (*Lease, error) {
+// permanentLeaseError marks a lease error that should not be retried.
+type permanentLeaseError struct{ err error }
+
+func (e *permanentLeaseError) Error() string { return e.err.Error() }
+
+func (c *Client) acquireLease(server, name string) (*Lease, error) {
 	c.mu.RLock()
-	if len(c.metaServers) == 0 {
-		c.mu.RUnlock()
-		return nil, ErrServiceUnavailable
-	}
-	server := c.metaServers[0]
 	url := fmt.Sprintf("%s/lease?name=%s&nodeid=%d", c.url(server), name, c.nodeID)
 	c.mu.RUnlock()
 
@@ -270,9 +299,9 @@ func (c *Client) acquireLease(name string) (*Lease, error) {
 		if e != nil {
 			return nil, e
 		}
-		return nil, fmt.Errorf("meta service: %s", string(b))
+		return nil, &permanentLeaseError{fmt.Errorf("meta service: %s", string(b))}
 	case http.StatusInternalServerError:
-		return nil, errors.New("meta service internal error")
+		return nil, &permanentLeaseError{errors.New("meta service internal error")}
 	default:
 		return nil, errors.New("unrecognized meta service error")
 	}

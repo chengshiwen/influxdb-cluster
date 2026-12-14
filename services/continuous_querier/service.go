@@ -223,6 +223,8 @@ func (s *Service) backgroundLoop() {
 			if _, err := s.MetaClient.AcquireLease(leaseName); err == nil {
 				s.Logger.Info("Running continuous queries by request", zap.Time("at", req.Now))
 				s.runContinuousQueries(req)
+			} else {
+				s.Logger.Debug("Not running continuous queries: lease not acquired", zap.Error(err))
 			}
 		case <-t.C:
 			if !s.hasContinuousQueries() {
@@ -231,6 +233,8 @@ func (s *Service) backgroundLoop() {
 			}
 			if _, err := s.MetaClient.AcquireLease(leaseName); err == nil {
 				s.runContinuousQueries(&RunRequest{Now: time.Now()})
+			} else {
+				s.Logger.Debug("Not running continuous queries: lease not acquired", zap.Error(err))
 			}
 			t.Reset(s.RunInterval)
 		}
@@ -328,8 +332,24 @@ func (s *Service) ExecuteContinuousQuery(dbi *meta.DatabaseInfo, cqi *meta.Conti
 
 	// We're about to run the query so store the current time closest to the nearest interval.
 	// If all is going well, this time should be the same as nextRun.
+	prevLastRun, hadLastRun := s.lastRuns[id]
 	cq.LastRun = truncate(now.Add(-offset), resampleEvery).Add(offset)
 	s.lastRuns[id] = cq.LastRun
+
+	// If the run fails (e.g. a node is down), restore the previous last run
+	// time so that the interval is retried on the next tick instead of being
+	// skipped.
+	failed := false
+	defer func() {
+		if !failed {
+			return
+		}
+		if hadLastRun {
+			s.lastRuns[id] = prevLastRun
+		} else {
+			delete(s.lastRuns, id)
+		}
+	}()
 
 	// Retrieve the oldest interval we should calculate based on the next time
 	// interval. We do this instead of using the current time just in case any
@@ -357,6 +377,7 @@ func (s *Service) ExecuteContinuousQuery(dbi *meta.DatabaseInfo, cqi *meta.Conti
 	}
 
 	if err := cq.q.SetTimeRange(startTime, endTime); err != nil {
+		failed = true
 		return false, fmt.Errorf("unable to set time range: %s", err)
 	}
 
@@ -383,6 +404,7 @@ func (s *Service) ExecuteContinuousQuery(dbi *meta.DatabaseInfo, cqi *meta.Conti
 	// Do the actual processing of the query & writing of results.
 	res := s.runContinuousQueryAndWriteResult(cq)
 	if res.Err != nil {
+		failed = true
 		return false, res.Err
 	}
 
